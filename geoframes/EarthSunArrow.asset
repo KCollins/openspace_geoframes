@@ -1,5 +1,5 @@
-local earth = asset.require("scene/solarsystem/planets/earth/earth")
-local sun = asset.require("scene/solarsystem/sun/sun")
+local earth = asset.require("scene/solarsystem/planets/earth/globe")
+local sun = asset.require("scene/solarsystem/sun/globe")
 
 local Node = {
   Identifier = "RenderableNodeArrow_Example",
