@@ -1,0 +1,556 @@
+-- geospace_coordinate_frames.asset
+-- Combined geospace, heliocentric, lunar, and local topocentric coordinate frames
+-- Target: OpenSpace v0.22
+
+local earthTransforms = asset.require("scene/solarsystem/planets/earth/transforms")
+local earthGlobe = asset.require("scene/solarsystem/planets/earth/globe")
+local sunGlobe = asset.require("scene/solarsystem/sun/globe")
+local moonGlobe = asset.require("scene/solarsystem/planets/earth/moon/globe")
+local coreKernels = asset.require("spice/core")
+
+-- Built-in OpenSpace CCMC / Earth frame transforms
+local gseAsset = asset.require("scene/solarsystem/planets/earth/transforms_gse")
+local gsmSmTimeAsset = asset.require("scene/solarsystem/planets/earth/transforms_gsm_sm_timedependent")
+
+-- Constants
+local R_EARTH = 6371000.0
+local R_SUN = 695700000.0
+local R_MOON = 1737400.0
+
+-- Helper tables to track all toggleable scene graph nodes & action identifiers
+local AllFrameNodeIdentifiers = {}
+local DefaultEnabledIdentifiers = {
+  ["GeoFrames_GEO"] = true
+}
+
+--------------------------------------------------------------------------------
+-- HELPER: Build a Coordinate Frame node + optional axis tip labels
+--------------------------------------------------------------------------------
+local function createFrameNode(config)
+  local id = config.Identifier
+  local scale = config.Scale or (5.0 * R_EARTH)
+  local enabled = config.Enabled or false
+  local guiPath = config.GuiPath or "/Coordinate Frames"
+  local nodes = {}
+
+  -- Main Cartesian Axes Node
+  local axesNode = {
+    Identifier = id,
+    Parent = config.Parent,
+    Transform = config.Transform or {
+      Scale = {
+        Type = "StaticScale",
+        Scale = scale
+      }
+    },
+    Renderable = {
+      Type = "RenderableCartesianAxes",
+      Enabled = enabled,
+      Caption = config.Name
+    },
+    GUI = {
+      Name = config.Name,
+      Path = guiPath,
+      Description = config.Description or ""
+    }
+  }
+  -- Ensure Scale is applied if a custom Transform wasn't overriding it
+  if axesNode.Transform.Scale == nil then
+    axesNode.Transform.Scale = {
+      Type = "StaticScale",
+      Scale = scale
+    }
+  end
+
+  table.insert(nodes, axesNode)
+  table.insert(AllFrameNodeIdentifiers, id)
+
+  -- Axis Tip Labels (child nodes positioned at +X, +Y, +Z in the parent frame)
+  local tipLabels = config.Labels or {
+    X = "X (" .. config.ShortName .. ")",
+    Y = "Y (" .. config.ShortName .. ")",
+    Z = "Z (" .. config.ShortName .. ")"
+  }
+  local labelOffset = 1.08 -- Slightly beyond the tip of the 1.0 unit axis
+  local fontSize = config.FontSize or 18
+
+  local axesMap = {
+    { key = "X", pos = { labelOffset, 0.0, 0.0 }, color = { 1.0, 0.25, 0.25 } },
+    { key = "Y", pos = { 0.0, labelOffset, 0.0 }, color = { 0.25, 1.0, 0.25 } },
+    { key = "Z", pos = { 0.0, 0.0, labelOffset }, color = { 0.35, 0.55, 1.0 } }
+  }
+
+  for _, axis in ipairs(axesMap) do
+    local labelId = id .. "_Label_" .. axis.key
+    table.insert(nodes, {
+      Identifier = labelId,
+      Parent = id,
+      Transform = {
+        Translation = {
+          Type = "StaticTranslation",
+          Position = axis.pos
+        }
+      },
+      Renderable = {
+        Type = "RenderableLabel",
+        Enabled = enabled,
+        Text = tipLabels[axis.key],
+        FontSize = fontSize,
+        Color = axis.color,
+        FacingCamera = true,
+        EnableFading = false
+      },
+      GUI = {
+        Name = config.ShortName .. " " .. axis.key .. " Label",
+        Path = guiPath .. "/" .. config.Name,
+        Hidden = true
+      }
+    })
+  end
+
+  return nodes
+end
+
+--------------------------------------------------------------------------------
+-- 1. CORE GEOSPACE FRAMES (Earth-Centered)
+--------------------------------------------------------------------------------
+local AllNodes = {}
+local function appendNodes(list)
+  for _, n in ipairs(list) do
+    table.insert(AllNodes, n)
+  end
+end
+
+-- GEO: Geographic Coordinates (Enabled by default)
+appendNodes(createFrameNode({
+  Identifier = "GeoFrames_GEO",
+  Name = "Geographic Coordinates (GEO)",
+  ShortName = "GEO",
+  Parent = earthTransforms.EarthIAU.Identifier,
+  Scale = 4.5 * R_EARTH,
+  Enabled = true,
+  GuiPath = "/Coordinate Frames/Geospace",
+  Description = "Body-fixed Earth frame (ITRF93 / IAU_EARTH). +X toward 0° lon (Prime Meridian), +Z along rotation axis."
+}))
+
+-- GEI: Geocentric Equatorial Inertial (J2000)
+appendNodes(createFrameNode({
+  Identifier = "GeoFrames_GEI",
+  Name = "Geocentric Equatorial Inertial (GEI)",
+  ShortName = "GEI",
+  Parent = earthTransforms.EarthInertial.Identifier,
+  Scale = 5.2 * R_EARTH,
+  Enabled = false,
+  GuiPath = "/Coordinate Frames/Geospace",
+  Description = "Earth-centered inertial frame (J2000). +X toward vernal equinox (First Point of Aries), +Z along celestial north pole."
+}))
+
+-- MAG: Geomagnetic Coordinates (Time-dependent IGRF dipole)
+-- Note: Uses OpenSpace's loaded EARTH_NORTH_POLE (399901) via a two-vector look/align or SM-like frame.
+-- If your SPICE kernel defines a dedicated MAG frame, you can swap SourceFrame below.
+appendNodes(createFrameNode({
+  Identifier = "GeoFrames_MAG",
+  Name = "Geomagnetic Coordinates (MAG)",
+  ShortName = "MAG",
+  Parent = gsmSmTimeAsset.SolarMagneticTimeDependent.Identifier,
+  Scale = 5.8 * R_EARTH,
+  Enabled = false,
+  GuiPath = "/Coordinate Frames/Geospace",
+  Description = "Geomagnetic dipole frame using the time-dependent north magnetic dipole axis (Z). Note: Tied to SM time-dependent dipole axis."
+}))
+
+-- GSE: Geocentric Solar Ecliptic
+appendNodes(createFrameNode({
+  Identifier = "GeoFrames_GSE",
+  Name = "Geocentric Solar Ecliptic (GSE)",
+  ShortName = "GSE",
+  Parent = gseAsset.GeocentricSolarEcliptic.Identifier,
+  Scale = 6.5 * R_EARTH,
+  Enabled = false,
+  GuiPath = "/Coordinate Frames/Geospace",
+  Description = "+X Earth-to-Sun, +Z toward ecliptic north pole, +Y toward dusk."
+}))
+
+-- GSEQ: Geocentric Solar Equatorial (approximated via GSE rotated/aligned or heliographic frame)
+appendNodes(createFrameNode({
+  Identifier = "GeoFrames_GSEQ",
+  Name = "Geocentric Solar Equatorial (GSEQ)",
+  ShortName = "GSEQ",
+  Parent = gseAsset.GeocentricSolarEcliptic.Identifier,
+  Transform = {
+    Rotation = {
+      Type = "StaticRotation",
+      -- Tilt of Sun's equatorial plane relative to ecliptic (~7.25 deg)
+      Rotation = { 0.1265, 0.0, 0.0 }
+    },
+    Scale = {
+      Type = "StaticScale",
+      Scale = 7.2 * R_EARTH
+    }
+  },
+  Enabled = false,
+  GuiPath = "/Coordinate Frames/Geospace",
+  Description = "+X Earth-to-Sun, +Y parallel to Sun's equatorial plane (inclined ~7.25° to ecliptic)."
+}))
+
+-- GSM: Geocentric Solar Magnetospheric (Time-dependent IGRF)
+appendNodes(createFrameNode({
+  Identifier = "GeoFrames_GSM",
+  Name = "Geocentric Solar Magnetospheric (GSM)",
+  ShortName = "GSM",
+  Parent = gsmSmTimeAsset.GeocentricSolarMagnetosphericTimeDependent.Identifier,
+  Scale = 7.9 * R_EARTH,
+  Enabled = false,
+  GuiPath = "/Coordinate Frames/Geospace",
+  Description = "Time-dependent dipole GSM frame. +X Earth-to-Sun, X-Z plane contains the magnetic dipole axis."
+}))
+
+-- SM: Solar Magnetic Coordinates (Time-dependent IGRF)
+appendNodes(createFrameNode({
+  Identifier = "GeoFrames_SM",
+  Name = "Solar Magnetic (SM)",
+  ShortName = "SM",
+  Parent = gsmSmTimeAsset.SolarMagneticTimeDependent.Identifier,
+  Scale = 8.6 * R_EARTH,
+  Enabled = false,
+  GuiPath = "/Coordinate Frames/Geospace",
+  Description = "Time-dependent dipole SM frame. +Z along north magnetic dipole axis, +Y perpendicular to Earth-Sun line toward dusk."
+}))
+
+--------------------------------------------------------------------------------
+-- 2. EXTENDED FRAMES (Local Topocentric, Heliocentric, Lunar, Solar Wind)
+--------------------------------------------------------------------------------
+
+-- ENU: East-North-Up (Movable placeholder at 0°N, 0°E on Earth's surface)
+appendNodes(createFrameNode({
+  Identifier = "GeoFrames_ENU",
+  Name = "East-North-Up (ENU)",
+  ShortName = "ENU",
+  Parent = earthGlobe.Earth.Identifier,
+  Transform = {
+    Translation = {
+      Type = "GlobeTranslation",
+      Globe = earthGlobe.Earth.Identifier,
+      Latitude = 0.0,
+      Longitude = 0.0,
+      Altitude = 10000.0
+    },
+    Scale = {
+      Type = "StaticScale",
+      Scale = 0.6 * R_EARTH
+    }
+  },
+  Labels = { X = "East", Y = "North", Z = "Up" },
+  Enabled = false,
+  GuiPath = "/Coordinate Frames/Local Topocentric",
+  Description = "Local topocentric frame on Earth's surface. Adjust Latitude/Longitude/Altitude in Scene properties to move it."
+}))
+
+-- RTN: Radial-Tangential-Normal (centered at Earth, oriented along Sun-Earth radial line)
+appendNodes(createFrameNode({
+  Identifier = "GeoFrames_RTN",
+  Name = "Radial-Tangential-Normal (RTN)",
+  ShortName = "RTN",
+  Parent = gseAsset.GeocentricSolarEcliptic.Identifier,
+  Transform = {
+    Rotation = {
+      Type = "StaticRotation",
+      -- Flip X and Y (180° around Z) so +R points radially outward from Sun toward Earth
+      Rotation = { 0.0, 0.0, 3.14159265 }
+    },
+    Scale = {
+      Type = "StaticScale",
+      Scale = 9.3 * R_EARTH
+    }
+  },
+  Labels = { X = "R (Radial)", Y = "T (Tangential)", Z = "N (Normal)" },
+  Enabled = false,
+  GuiPath = "/Coordinate Frames/Heliocentric & Lunar",
+  Description = "Spacecraft/solar wind frame. +R points radially outward from the Sun, +T points in direction of planetary motion."
+}))
+
+-- HEE: Heliocentric Earth Ecliptic (Sun-centered)
+appendNodes(createFrameNode({
+  Identifier = "GeoFrames_HEE",
+  Name = "Heliocentric Earth Ecliptic (HEE)",
+  ShortName = "HEE",
+  Parent = sunGlobe.Sun.Identifier,
+  Transform = {
+    Rotation = {
+      Type = "SpiceRotation",
+      SourceFrame = "ECLIPJ2000",
+      DestinationFrame = coreKernels.Frame.Galactic
+    },
+    Scale = {
+      Type = "StaticScale",
+      Scale = 25.0 * R_SUN
+    }
+  },
+  Enabled = false,
+  GuiPath = "/Coordinate Frames/Heliocentric & Lunar",
+  Description = "Sun-centered ecliptic frame (ECLIPJ2000 baseline)."
+}))
+
+-- HEEQ: Heliocentric Earth Equatorial (Sun-centered)
+appendNodes(createFrameNode({
+  Identifier = "GeoFrames_HEEQ",
+  Name = "Heliocentric Earth Equatorial (HEEQ)",
+  ShortName = "HEEQ",
+  Parent = sunGlobe.Sun.Identifier,
+  Transform = {
+    Rotation = {
+      Type = "SpiceRotation",
+      SourceFrame = "IAU_SUN",
+      DestinationFrame = coreKernels.Frame.Galactic
+    },
+    Scale = {
+      Type = "StaticScale",
+      Scale = 30.0 * R_SUN
+    }
+  },
+  Enabled = false,
+  GuiPath = "/Coordinate Frames/Heliocentric & Lunar",
+  Description = "Sun-centered equatorial frame aligned with the solar rotation axis."
+}))
+
+-- LSE: Lunar Solar Ecliptic (Moon-centered)
+appendNodes(createFrameNode({
+  Identifier = "GeoFrames_LSE",
+  Name = "Lunar Solar Ecliptic (LSE)",
+  ShortName = "LSE",
+  Parent = moonGlobe.Moon.Identifier,
+  Transform = {
+    Rotation = {
+      Type = "SpiceRotation",
+      SourceFrame = gseAsset.Frame.GSE,
+      DestinationFrame = coreKernels.Frame.Galactic
+    },
+    Scale = {
+      Type = "StaticScale",
+      Scale = 6.0 * R_MOON
+    }
+  },
+  Enabled = false,
+  GuiPath = "/Coordinate Frames/Heliocentric & Lunar",
+  Description = "Moon-centered solar ecliptic frame aligned with Earth-Sun line and ecliptic pole."
+}))
+
+--------------------------------------------------------------------------------
+-- 3. REFERENCE VECTORS
+--------------------------------------------------------------------------------
+local EarthSunArrow = {
+  Identifier = "GeoFrames_Ref_EarthSunArrow",
+  Parent = earthGlobe.Earth.Identifier,
+  Renderable = {
+    Type = "RenderableNodeArrow",
+    Enabled = false,
+    StartNode = earthGlobe.Earth.Identifier,
+    EndNode = sunGlobe.Sun.Identifier,
+    Offset = 0.2 * R_EARTH,
+    Length = 10.0 * R_EARTH,
+    Width = 900000.0
+  },
+  GUI = {
+    Name = "Earth to Sun Arrow",
+    Path = "/Coordinate Frames/Reference Vectors"
+  }
+}
+table.insert(AllNodes, EarthSunArrow)
+table.insert(AllFrameNodeIdentifiers, EarthSunArrow.Identifier)
+
+-- Helper to create a simple two-point reference axis line using RenderableNodeLine
+local function createAxisLine(id, name, parentId, scale, color)
+  local startId = id .. "_South"
+  local endId = id .. "_North"
+
+  table.insert(AllNodes, {
+    Identifier = startId,
+    Parent = parentId,
+    Transform = {
+      Translation = {
+        Type = "StaticTranslation",
+        Position = { 0.0, 0.0, -scale }
+      }
+    },
+    GUI = { Name = name .. " (South)", Path = "/Coordinate Frames/Reference Vectors", Hidden = true }
+  })
+
+  table.insert(AllNodes, {
+    Identifier = endId,
+    Parent = parentId,
+    Transform = {
+      Translation = {
+        Type = "StaticTranslation",
+        Position = { 0.0, 0.0, scale }
+      }
+    },
+    GUI = { Name = name .. " (North)", Path = "/Coordinate Frames/Reference Vectors", Hidden = true }
+  })
+
+  local lineNode = {
+    Identifier = id,
+    Parent = parentId,
+    Renderable = {
+      Type = "RenderableNodeLine",
+      Enabled = false,
+      StartNode = startId,
+      EndNode = endId,
+      LineColor = color,
+      LineWidth = 3.0
+    },
+    GUI = {
+      Name = name,
+      Path = "/Coordinate Frames/Reference Vectors"
+    }
+  }
+
+  table.insert(AllNodes, lineNode)
+  table.insert(AllFrameNodeIdentifiers, id)
+end
+
+createAxisLine(
+  "GeoFrames_Ref_DipoleAxis",
+  "Magnetic Dipole Axis (Time-Dependent)",
+  gsmSmTimeAsset.SolarMagneticTimeDependent.Identifier,
+  10.0 * R_EARTH,
+  { 1.0, 0.4, 0.85 }
+)
+
+createAxisLine(
+  "GeoFrames_Ref_RotationAxis",
+  "Earth Rotation Axis",
+  earthTransforms.EarthIAU.Identifier,
+  10.0 * R_EARTH,
+  { 0.9, 0.9, 0.2 }
+)
+
+--------------------------------------------------------------------------------
+-- 4. ACTIONS PANEL BUTTONS
+--------------------------------------------------------------------------------
+local function toggleFrameWithLabels(id, state)
+  local prop = "Scene." .. id .. ".Renderable.Enabled"
+  local current = openspace.propertyValue(prop)
+  local target = state
+  if target == nil then
+    target = not current
+  end
+  openspace.setPropertyValueSingle(prop, target)
+
+  -- Keep X, Y, Z tip labels synced with the frame visibility
+  for _, axis in ipairs({ "X", "Y", "Z" }) do
+    local labelProp = "Scene." .. id .. "_Label_" .. axis .. ".Renderable.Enabled"
+    if openspace.hasProperty(labelProp) then
+      openspace.setPropertyValueSingle(labelProp, target)
+    end
+  end
+end
+
+local Actions = {}
+
+local function registerToggleAction(id, label, guiPath)
+  table.insert(Actions, {
+    Identifier = "os.geoframes.toggle." .. id,
+    Name = "Toggle " .. label,
+    Command = string.format(
+      [[
+      local prop = "Scene.%s.Renderable.Enabled"
+      local nextState = not openspace.propertyValue(prop)
+      openspace.setPropertyValueSingle(prop, nextState)
+      for _, ax in ipairs({"X", "Y", "Z"}) do
+        local lp = "Scene.%s_Label_" .. ax .. ".Renderable.Enabled"
+        if openspace.hasProperty(lp) then openspace.setPropertyValueSingle(lp, nextState) end
+      end
+      ]],
+      id, id
+    ),
+    Documentation = "Turn " .. label .. " on or off (including axis tip labels).",
+    GuiPath = guiPath or "/Coordinate Frames",
+    IsLocal = false
+  })
+end
+
+-- Register individual toggles
+registerToggleAction("GeoFrames_GEO", "GEO", "/Coordinate Frames/Geospace")
+registerToggleAction("GeoFrames_GEI", "GEI", "/Coordinate Frames/Geospace")
+registerToggleAction("GeoFrames_MAG", "MAG", "/Coordinate Frames/Geospace")
+registerToggleAction("GeoFrames_GSE", "GSE", "/Coordinate Frames/Geospace")
+registerToggleAction("GeoFrames_GSEQ", "GSEQ", "/Coordinate Frames/Geospace")
+registerToggleAction("GeoFrames_GSM", "GSM", "/Coordinate Frames/Geospace")
+registerToggleAction("GeoFrames_SM", "SM", "/Coordinate Frames/Geospace")
+
+registerToggleAction("GeoFrames_ENU", "ENU (Local)", "/Coordinate Frames/Local Topocentric")
+registerToggleAction("GeoFrames_RTN", "RTN", "/Coordinate Frames/Heliocentric & Lunar")
+registerToggleAction("GeoFrames_HEE", "HEE (Sun)", "/Coordinate Frames/Heliocentric & Lunar")
+registerToggleAction("GeoFrames_HEEQ", "HEEQ (Sun)", "/Coordinate Frames/Heliocentric & Lunar")
+registerToggleAction("GeoFrames_LSE", "LSE (Moon)", "/Coordinate Frames/Heliocentric & Lunar")
+
+registerToggleAction("GeoFrames_Ref_EarthSunArrow", "Earth-Sun Arrow", "/Coordinate Frames/Reference Vectors")
+registerToggleAction("GeoFrames_Ref_DipoleAxis", "Magnetic Dipole Axis", "/Coordinate Frames/Reference Vectors")
+registerToggleAction("GeoFrames_Ref_RotationAxis", "Earth Rotation Axis", "/Coordinate Frames/Reference Vectors")
+
+-- Utility: Hide All Frames
+local hideAllCmd = ""
+for _, id in ipairs(AllFrameNodeIdentifiers) do
+  hideAllCmd = hideAllCmd .. string.format([[
+    openspace.setPropertyValueSingle("Scene.%s.Renderable.Enabled", false)
+    for _, ax in ipairs({"X", "Y", "Z"}) do
+      local lp = "Scene.%s_Label_" .. ax .. ".Renderable.Enabled"
+      if openspace.hasProperty(lp) then openspace.setPropertyValueSingle(lp, false) end
+    end
+  ]], id, id)
+end
+
+table.insert(Actions, {
+  Identifier = "os.geoframes.hide_all",
+  Name = "Hide All Coordinate Frames",
+  Command = hideAllCmd,
+  Documentation = "Hides all coordinate frames, labels, and reference vectors.",
+  GuiPath = "/Coordinate Frames",
+  IsLocal = false
+})
+
+-- Utility: Reset to Defaults (GEO on, all others off)
+local resetCmd = hideAllCmd .. [[
+  openspace.setPropertyValueSingle("Scene.GeoFrames_GEO.Renderable.Enabled", true)
+  for _, ax in ipairs({"X", "Y", "Z"}) do
+    local lp = "Scene.GeoFrames_GEO_Label_" .. ax .. ".Renderable.Enabled"
+    if openspace.hasProperty(lp) then openspace.setPropertyValueSingle(lp, true) end
+  end
+]]
+
+table.insert(Actions, {
+  Identifier = "os.geoframes.reset_defaults",
+  Name = "Reset Coordinate Frames (GEO Only)",
+  Command = resetCmd,
+  Documentation = "Turns off all frames except GEO.",
+  GuiPath = "/Coordinate Frames",
+  IsLocal = false
+})
+
+--------------------------------------------------------------------------------
+-- INITIALIZE / DEINITIALIZE
+--------------------------------------------------------------------------------
+asset.onInitialize(function()
+  for _, node in ipairs(AllNodes) do
+    openspace.addSceneGraphNode(node)
+  end
+  for _, action in ipairs(Actions) do
+    openspace.action.registerAction(action)
+  end
+end)
+
+asset.onDeinitialize(function()
+  for _, action in ipairs(Actions) do
+    openspace.action.removeAction(action.Identifier)
+  end
+  for i = #AllNodes, 1, -1 do
+    openspace.removeSceneGraphNode(AllNodes[i])
+  end
+end)
+
+asset.meta = {
+  Name = "Geospace Coordinate Frames",
+  Version = "1.0",
+  Description = "Combined toggleable geospace, heliocentric, lunar, and local topocentric coordinate frames with axis labels and reference vectors.",
+  License = "MIT"
+}
